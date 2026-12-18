@@ -22,7 +22,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -513,7 +514,14 @@ const PAGE: usize = 64 << 10;
 /// Then its bytes, which of its places hold a page, and whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
 /// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+struct Section(
+    HANDLE,
+    Box<[std::sync::atomic::AtomicU64]>,
+    usize,
+    Mutex<Places>,
+    bool,
+    Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -641,6 +649,12 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        if let Some(view) = self.5.take()
+            && unsafe { UnmapViewOfFile(view) } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(%error, "physical pages: temporary view still mapped");
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -794,7 +808,24 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn commit_reserved_section(handle: HANDLE, size: usize) -> std::io::Result<()> {
+fn release_temporary_view(
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    unmap: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+    fallback: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+) -> Option<MEMORY_MAPPED_VIEW_ADDRESS> {
+    if unmap(view) != 0 || fallback(view) != 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    tracing::warn!(%error, "physical pages: retrying temporary view cleanup on section release");
+    Some(view)
+}
+
+fn commit_reserved_section(
+    handle: HANDLE,
+    size: usize,
+    pending: &mut Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+) -> std::io::Result<()> {
     let process = unsafe { GetCurrentProcess() };
     let view = unsafe {
         MapViewOfFile3(
@@ -818,10 +849,11 @@ fn commit_reserved_section(handle: HANDLE, size: usize) -> std::io::Result<()> {
     } else {
         Ok(())
     };
-    if unsafe { UnmapViewOfFile2(process, view, 0) } == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(size, %error, "physical pages: could not release temporary view");
-    }
+    *pending = release_temporary_view(
+        view,
+        |at| unsafe { UnmapViewOfFile2(process, at, 0) },
+        |at| unsafe { UnmapViewOfFile(at) },
+    );
     result
 }
 
@@ -861,10 +893,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
     let reserved = pool || larp_gpu::on_wine();
     let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
+    let mut pending = None;
     let whole = if pool || handle.is_null() {
         false
     } else if reserved {
-        commit_reserved_section(handle, size)
+        commit_reserved_section(handle, size, &mut pending)
             .inspect_err(|error| {
                 tracing::warn!(n, %error, "physical pages: committing reserved section on demand");
             })
@@ -896,7 +929,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section(
+        handle,
+        committed,
+        size,
+        Mutex::default(),
+        pool,
+        pending,
+    ));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1875,6 +1915,7 @@ mod joined_mapping_tests {
             32 * PAGE,
             Mutex::default(),
             false,
+            None,
         ))
     });
 
@@ -2020,6 +2061,36 @@ mod placeholder_tests {
     #[cfg(all(windows, target_arch = "x86_64"))]
     mod wine_sentinel;
 
+    #[test]
+    fn temporary_view_retries_only_after_failed_unmaps() {
+        let mut byte = 0u8;
+        let view = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: std::ptr::from_mut(&mut byte).cast(),
+        };
+        let pending = release_temporary_view(view, |_| 1, |_| panic!("already released"));
+        assert!(pending.is_none());
+        for released in [true, false] {
+            let mut tried = false;
+            let pending = release_temporary_view(
+                view,
+                |at| {
+                    assert_eq!(at.Value, view.Value);
+                    0
+                },
+                |at| {
+                    tried = true;
+                    assert_eq!(at.Value, view.Value);
+                    BOOL::from(released)
+                },
+            );
+            assert!(tried);
+            assert_eq!(
+                pending.map(|at| at.Value),
+                (!released).then_some(view.Value)
+            );
+        }
+    }
+
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
     /// its start), with the placeholders `known` (start and length in
     /// pages) believed, and a view mapped in place of the placeholder that
@@ -2126,7 +2197,14 @@ mod placeholder_tests {
             };
             assert!(!handle.is_null());
             let committed = Box::new([AtomicU64::new(u64::MAX)]);
-            Arc::new(Section(handle, committed, size, Mutex::default(), false))
+            Arc::new(Section(
+                handle,
+                committed,
+                size,
+                Mutex::default(),
+                false,
+                None,
+            ))
         }
 
         struct Reservation(usize);

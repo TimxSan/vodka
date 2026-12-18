@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Keep physical page contents visible to concurrent readers when a neighbouring mapping changes under Wine or Proton. Adapted from [jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330).
+- Keep physical page contents visible to concurrent readers when a neighbouring mapping changes under Wine or Proton. Retry cleanup if releasing the temporary mapping fails. Adapted from [jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330).
 
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
