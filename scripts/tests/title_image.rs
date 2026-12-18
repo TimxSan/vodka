@@ -45,11 +45,13 @@ impl TitleImage {
 impl Drop for TitleImage {
     fn drop(&mut self) {
         let released = unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
-        assert_ne!(
-            released,
-            0,
-            "release failed: {}",
-            std::io::Error::last_os_error()
-        );
+        if released == 0 {
+            let error = std::io::Error::last_os_error();
+            if std::thread::panicking() {
+                tracing::error!(%error, "test image release failed while unwinding");
+            } else {
+                panic!("test image release failed: {error}");
+            }
+        }
     }
 }
